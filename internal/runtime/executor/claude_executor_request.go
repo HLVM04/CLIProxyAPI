@@ -335,14 +335,22 @@ func isClaudeOpus55FamilyModel(model string) bool {
 	return false
 }
 
-func isClaudeSonnet55Model(model string) bool {
+// isClaudeSonnet55FamilyModel reports Sonnet 5.5 and Sonnet 5.6, which share
+// request rules. Thinking modes differ (Sonnet 5.6 is adaptive-only), but those
+// come from the registry's thinking metadata, not from this check.
+func isClaudeSonnet55FamilyModel(model string) bool {
 	model = claudeCanonicalModel(model)
-	return model == "claude-sonnet-5-5" || strings.HasPrefix(model, "claude-sonnet-5-5-") || strings.HasPrefix(model, "claude-sonnet-5-5[")
+	for _, id := range []string{"claude-sonnet-5-5", "claude-sonnet-5-6"} {
+		if model == id || strings.HasPrefix(model, id+"-") || strings.HasPrefix(model, id+"[") {
+			return true
+		}
+	}
+	return false
 }
 
 func isClaudeSonnet5Model(model string) bool {
 	model = claudeCanonicalModel(model)
-	if isClaudeSonnet55Model(model) {
+	if isClaudeSonnet55FamilyModel(model) {
 		return false
 	}
 	return model == "claude-sonnet-5" || strings.HasPrefix(model, "claude-sonnet-5-") || strings.HasPrefix(model, "claude-sonnet-5[")
@@ -376,7 +384,7 @@ func isClaudeFable51OnlyModel(model string) bool {
 // prefix fails binding validation unless the request opts into dropping them.
 // See https://platform.claude.com/docs/en/build-with-claude/preserved-thinking
 func isClaudePreservedThinkingModel(model string) bool {
-	return isClaudeOpus55FamilyModel(model) || isClaudeSonnet55Model(model) || isClaudeHaiku55Model(model) || isClaudeFable51OnlyModel(model) || isClaudeFable52Model(model)
+	return isClaudeOpus55FamilyModel(model) || isClaudeSonnet55FamilyModel(model) || isClaudeHaiku55Model(model) || isClaudeFable51OnlyModel(model) || isClaudeFable52Model(model)
 }
 
 // claudeThinkingTypeAcceptsBlockBinding reports whether the body's thinking
@@ -388,7 +396,7 @@ func claudeThinkingTypeAcceptsBlockBinding(model, thinkingType string) bool {
 	case "adaptive":
 		return true
 	case "enabled":
-		return !isClaudeHaiku55Model(model) && !isClaudeSonnet55Model(model)
+		return !isClaudeHaiku55Model(model) && !isClaudeSonnet55FamilyModel(model)
 	default:
 		return false
 	}
@@ -476,7 +484,7 @@ func applyClaudePreservedThinkingBindingDoc(doc *ojson.Doc) bool {
 // Claude Code 2.1.351 added Fable 5.2 and Haiku 5.5.
 func claudeModelUsesProgressDisplay(model string) bool {
 	return isClaudeOpus55FamilyModel(model) || isClaudeFable51Model(model) || isClaudeFable52Model(model) ||
-		isClaudeSonnet5Model(model) || isClaudeSonnet55Model(model) || isClaudeHaiku55Model(model)
+		isClaudeSonnet5Model(model) || isClaudeSonnet55FamilyModel(model) || isClaudeHaiku55Model(model)
 }
 
 func isClaudeFable52Model(model string) bool {
@@ -522,7 +530,7 @@ func claudeModelHasPerTurnEffort(model string) bool {
 	return isClaudeOpus55FamilyModel(model) ||
 		strings.HasPrefix(claudeCanonicalModel(model), "claude-fable-5-1") ||
 		isClaudeFable52Model(model) ||
-		isClaudeSonnet55Model(model) ||
+		isClaudeSonnet55FamilyModel(model) ||
 		isClaudeHaiku55Model(model)
 }
 

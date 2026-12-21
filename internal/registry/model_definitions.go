@@ -56,7 +56,7 @@ func GetClaudeModels() []*ModelInfo {
 // missing, so a later catalog definition replaces it automatically.
 // The input slice is never modified.
 func WithClaudeFallbacks(models []*ModelInfo) []*ModelInfo {
-	return appendMissingModelInfos(models, claudeOpus56ModelInfo(), claudeMythos51ModelInfo(), claudeMythos52ModelInfo())
+	return appendMissingModelInfos(models, claudeOpus56ModelInfo(), claudeSonnet56ModelInfo(), claudeMythos51ModelInfo(), claudeMythos52ModelInfo())
 }
 
 // claudeOpus56ModelInfo mirrors claude-opus-5-5, whose limits and capabilities
@@ -64,6 +64,16 @@ func WithClaudeFallbacks(models []*ModelInfo) []*ModelInfo {
 func claudeOpus56ModelInfo() *ModelInfo {
 	webSearch := true
 	info := claudeAdaptiveModelInfo("claude-opus-5-6", "Claude Opus 5.6", "Latest premium model combining maximum intelligence with practical performance", 1797811200)
+	info.NativeCapabilities = &NativeCapabilities{WebSearch: &webSearch}
+	return info
+}
+
+// claudeSonnet56ModelInfo describes Sonnet 5.6 (released 2026-12-21). Unlike
+// Sonnet 5.5 it accepts only adaptive thinking, so it has no between_tools
+// disable type.
+func claudeSonnet56ModelInfo() *ModelInfo {
+	webSearch := true
+	info := claudeAdaptiveModelInfo("claude-sonnet-5-6", "Claude Sonnet 5.6", "Anthropic's agentic Sonnet model for coding, tool use, and enterprise workflows", 1797811200)
 	info.NativeCapabilities = &NativeCapabilities{WebSearch: &webSearch}
 	return info
 }

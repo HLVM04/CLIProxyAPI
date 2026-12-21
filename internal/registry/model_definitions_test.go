@@ -629,6 +629,11 @@ func TestClaudeFallbacksAddedOnlyWhenMissing(t *testing.T) {
 		t.Fatalf("expected claude-opus-5-6 fallback with Opus 5.5 limits, got %+v", opus56)
 	}
 
+	sonnet56 := byID["claude-sonnet-5-6"]
+	if sonnet56 == nil || sonnet56.Thinking == nil || sonnet56.Thinking.ZeroAllowed || sonnet56.Thinking.DisableType != "" {
+		t.Fatalf("expected adaptive-only claude-sonnet-5-6 fallback, got %+v", sonnet56)
+	}
+
 	if got := LookupStaticModelInfo("claude-mythos-5-1[1m]"); got == nil || got.ID != "claude-mythos-5-1" {
 		t.Fatalf("expected static lookup to resolve the fallback family, got %+v", got)
 	}

@@ -29,8 +29,8 @@ func TestIssue6193_Sonnet55ToolChangeBeta(t *testing.T) {
 		if isClaudeSonnet5Model(model) {
 			t.Fatalf("isClaudeSonnet5Model(%q) = true, want false", model)
 		}
-		if !isClaudeSonnet55Model(model) {
-			t.Fatalf("isClaudeSonnet55Model(%q) = false, want true", model)
+		if !isClaudeSonnet55FamilyModel(model) {
+			t.Fatalf("isClaudeSonnet55FamilyModel(%q) = false, want true", model)
 		}
 		if !claudeModelUsesProgressDisplay(model) {
 			t.Fatalf("claudeModelUsesProgressDisplay(%q) = false, want true", model)
@@ -50,8 +50,8 @@ func TestIssue6193_Sonnet55ToolChangeBeta(t *testing.T) {
 		if !isClaudeSonnet5Model(model) {
 			t.Fatalf("isClaudeSonnet5Model(%q) = false, want true", model)
 		}
-		if isClaudeSonnet55Model(model) {
-			t.Fatalf("isClaudeSonnet55Model(%q) = true, want false", model)
+		if isClaudeSonnet55FamilyModel(model) {
+			t.Fatalf("isClaudeSonnet55FamilyModel(%q) = true, want false", model)
 		}
 		if !claudeModelUsesProgressDisplay(model) {
 			t.Fatalf("claudeModelUsesProgressDisplay(%q) = false, want true", model)
