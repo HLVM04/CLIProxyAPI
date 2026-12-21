@@ -47,7 +47,63 @@ type staticModelsJSON struct {
 
 // GetClaudeModels returns the standard Claude model definitions.
 func GetClaudeModels() []*ModelInfo {
-	return cloneModelInfos(getModels().Claude)
+	return cloneModelInfos(WithClaudeFallbacks(getModels().Claude))
+}
+
+// WithClaudeFallbacks returns models plus hard-coded Claude definitions that the
+// remote or embedded models.json may not list yet. Unlike the Codex and xAI
+// built-ins, catalog entries win: a fallback is added only when its ID is
+// missing, so a later catalog definition replaces it automatically.
+// The input slice is never modified.
+func WithClaudeFallbacks(models []*ModelInfo) []*ModelInfo {
+	return appendMissingModelInfos(models, claudeOpus56ModelInfo(), claudeMythos51ModelInfo(), claudeMythos52ModelInfo())
+}
+
+// claudeOpus56ModelInfo mirrors claude-opus-5-5, whose limits and capabilities
+// Opus 5.6 shares per the Anthropic models API (released 2026-12-21).
+func claudeOpus56ModelInfo() *ModelInfo {
+	webSearch := true
+	info := claudeAdaptiveModelInfo("claude-opus-5-6", "Claude Opus 5.6", "Latest premium model combining maximum intelligence with practical performance", 1797811200)
+	info.NativeCapabilities = &NativeCapabilities{WebSearch: &webSearch}
+	return info
+}
+
+// claudeMythos51ModelInfo mirrors claude-fable-5-1, whose capabilities and
+// API surface Mythos 5.1 shares (verified organizations only).
+func claudeMythos51ModelInfo() *ModelInfo {
+	return claudeMythosModelInfo("claude-mythos-5-1", "Claude Mythos 5.1", "Claude Fable 5.1", 1788220800)
+}
+
+// claudeMythos52ModelInfo mirrors claude-fable-5-2, whose capabilities and
+// API surface Mythos 5.2 shares (verified organizations only).
+func claudeMythos52ModelInfo() *ModelInfo {
+	return claudeMythosModelInfo("claude-mythos-5-2", "Claude Mythos 5.2", "Claude Fable 5.2", 1794250800)
+}
+
+func claudeMythosModelInfo(id, displayName, fableName string, created int64) *ModelInfo {
+	return claudeAdaptiveModelInfo(id, displayName, displayName+" offers the capabilities, pricing, and API surface of "+fableName+", available to verified organizations only.", created)
+}
+
+// claudeAdaptiveModelInfo describes a 1M-context Claude model that only
+// accepts adaptive thinking with low through max effort.
+func claudeAdaptiveModelInfo(id, displayName, description string, created int64) *ModelInfo {
+	return &ModelInfo{
+		ID:                  id,
+		Object:              "model",
+		Created:             created,
+		OwnedBy:             "anthropic",
+		Type:                "claude",
+		DisplayName:         displayName,
+		Description:         description,
+		ContextLength:       1000000,
+		MaxCompletionTokens: 128000,
+		Thinking: &ThinkingSupport{
+			DynamicAllowed: true,
+			Levels:         []string{"low", "medium", "high", "xhigh", "max"},
+		},
+		SupportedInputModalities:  []string{"text", "image"},
+		SupportedOutputModalities: []string{"text"},
+	}
 }
 
 // GetCopilotModels returns the Copilot presets from the active model catalog.
@@ -542,6 +598,40 @@ func upsertModelInfos(models []*ModelInfo, extras ...*ModelInfo) []*ModelInfo {
 	return filtered
 }
 
+// appendMissingModelInfos returns models plus the extras whose IDs are not
+// already present (case-insensitive). Existing entries are kept, and models is
+// copied before appending so a shared catalog slice is never modified.
+func appendMissingModelInfos(models []*ModelInfo, extras ...*ModelInfo) []*ModelInfo {
+	seen := make(map[string]struct{}, len(models)+len(extras))
+	for _, model := range models {
+		if model != nil {
+			seen[strings.ToLower(strings.TrimSpace(model.ID))] = struct{}{}
+		}
+	}
+	var out []*ModelInfo
+	for _, extra := range extras {
+		if extra == nil {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(extra.ID))
+		if key == "" {
+			continue
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		if out == nil {
+			out = append(make([]*ModelInfo, 0, len(models)+len(extras)), models...)
+		}
+		out = append(out, extra)
+	}
+	if out == nil {
+		return models
+	}
+	return out
+}
+
 // cloneModelInfos returns a shallow copy of the slice with each element deep-cloned.
 func cloneModelInfos(models []*ModelInfo) []*ModelInfo {
 	if len(models) == 0 {
@@ -582,7 +672,7 @@ func staticModelDefinitionsByChannel(channel string) []*ModelInfo {
 	}
 	switch channel {
 	case "claude":
-		return data.Claude
+		return WithClaudeFallbacks(data.Claude)
 	case "gemini", "gemini-interactions":
 		return data.Gemini
 	case "vertex":
@@ -796,7 +886,7 @@ func lookupStaticModelInfo(modelID string, additionalCatalog []*ModelInfo) *Mode
 		data = &staticModelsJSON{}
 	}
 	for _, models := range [][]*ModelInfo{
-		data.Claude,
+		WithClaudeFallbacks(data.Claude),
 		data.Gemini,
 		data.Vertex,
 		data.AIStudio,

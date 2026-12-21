@@ -584,3 +584,65 @@ func TestGetGoogleUltraModelsThinkingLevels(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeFallbacksAddedOnlyWhenMissing(t *testing.T) {
+	modelsCatalogStore.mu.RLock()
+	original := modelsCatalogStore.data
+	modelsCatalogStore.mu.RUnlock()
+	t.Cleanup(func() {
+		modelsCatalogStore.mu.Lock()
+		modelsCatalogStore.data = original
+		modelsCatalogStore.mu.Unlock()
+	})
+
+	catalogMythos := &ModelInfo{ID: "claude-mythos-5-2", DisplayName: "From catalog", MaxCompletionTokens: 64000}
+	data := *original
+	data.Claude = []*ModelInfo{{ID: "claude-fable-5-1"}, catalogMythos}
+	modelsCatalogStore.mu.Lock()
+	modelsCatalogStore.data = &data
+	modelsCatalogStore.mu.Unlock()
+
+	byID := make(map[string]*ModelInfo)
+	count := 0
+	for _, m := range GetClaudeModels() {
+		if m.ID == "claude-mythos-5-2" {
+			count++
+		}
+		byID[m.ID] = m
+	}
+	if count != 1 {
+		t.Fatalf("expected claude-mythos-5-2 exactly once, got %d", count)
+	}
+	if len(data.Claude) != 2 {
+		t.Fatalf("fallbacks must not modify the catalog slice, got %d entries", len(data.Claude))
+	}
+	if got := byID["claude-mythos-5-2"]; got.DisplayName != "From catalog" || got.MaxCompletionTokens != 64000 {
+		t.Fatalf("catalog entry must win over the fallback, got %+v", got)
+	}
+	mythos51 := byID["claude-mythos-5-1"]
+	if mythos51 == nil || mythos51.ContextLength != 1000000 || mythos51.MaxCompletionTokens != 128000 || mythos51.Thinking == nil || mythos51.Thinking.ZeroAllowed {
+		t.Fatalf("expected claude-mythos-5-1 fallback with Fable 5.1 limits, got %+v", mythos51)
+	}
+	opus56 := byID["claude-opus-5-6"]
+	if opus56 == nil || opus56.ContextLength != 1000000 || opus56.MaxCompletionTokens != 128000 || opus56.Thinking == nil || opus56.Thinking.ZeroAllowed ||
+		opus56.NativeCapabilities == nil || opus56.NativeCapabilities.WebSearch == nil || !*opus56.NativeCapabilities.WebSearch {
+		t.Fatalf("expected claude-opus-5-6 fallback with Opus 5.5 limits, got %+v", opus56)
+	}
+
+	if got := LookupStaticModelInfo("claude-mythos-5-1[1m]"); got == nil || got.ID != "claude-mythos-5-1" {
+		t.Fatalf("expected static lookup to resolve the fallback family, got %+v", got)
+	}
+	if got := LookupStaticModelInfo("claude-opus-5-6"); got == nil || got.ID != "claude-opus-5-6" {
+		t.Fatalf("expected static lookup to find claude-opus-5-6, got %+v", got)
+	}
+	if got := LookupStaticModelInfoByChannel("claude-opus-5-6[1m]", "claude"); got == nil || got.ID != "claude-opus-5-6" {
+		t.Fatalf("expected channel lookup to resolve claude-opus-5-6[1m], got %+v", got)
+	}
+	found := false
+	for _, m := range GetStaticModelDefinitionsByChannel("claude") {
+		found = found || m.ID == "claude-opus-5-6"
+	}
+	if !found {
+		t.Fatal("expected claude channel definitions to include claude-opus-5-6")
+	}
+}
