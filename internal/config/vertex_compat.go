@@ -17,6 +17,9 @@ type VertexCompatKey struct {
 	// Maps to the x-goog-api-key header.
 	APIKey string `yaml:"api-key" json:"api-key"`
 
+	// AccountID is an optional logical account identifier propagated to usage records, request events, and host.auth metadata.
+	AccountID string `yaml:"account-id,omitempty" json:"account-id,omitempty"`
+
 	// Priority controls selection preference when multiple credentials match.
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
@@ -39,6 +42,11 @@ type VertexCompatKey struct {
 	// ProxyURL optionally overrides the global proxy for this API key.
 	ProxyURL string `yaml:"proxy-url,omitempty" json:"proxy-url,omitempty"`
 
+	// ConnectionPool configures upstream connection reuse for this credential.
+	// Omitted disables pooling (preserving the fresh-transport-per-request default);
+	// pools stay per credential, so opting in never shares connections with another key.
+	ConnectionPool *ProxyConnectionPoolConfig `yaml:"connection-pool,omitempty" json:"connection-pool,omitempty"`
+
 	// Headers optionally adds extra HTTP headers for requests sent with this key.
 	// Commonly used for cookies, user-agent, and other authentication headers.
 	Headers map[string]string `yaml:"headers,omitempty" json:"headers,omitempty"`
@@ -56,6 +64,12 @@ type VertexCompatKey struct {
 	// RequestRetry optionally overrides the global request-retry for this credential.
 	// Nil or a negative value means "use the global request-retry". 0 disables additional retry rounds.
 	RequestRetry *int `yaml:"request-retry,omitempty" json:"request-retry,omitempty"`
+
+	// RequestScopedErrors configures custom classification rules for upstream errors.
+	RequestScopedErrors []RequestScopedErrorRule `yaml:"request-scoped-errors,omitempty" json:"request-scoped-errors,omitempty"`
+
+	// StreamFunctionCallArguments opts in to argument deltas on native Vertex streams.
+	StreamFunctionCallArguments bool `yaml:"stream-function-call-arguments,omitempty" json:"stream-function-call-arguments,omitempty"`
 
 	// Interactions optionally enables native Vertex Interactions API routing for this key.
 	Interactions *bool `yaml:"interactions,omitempty" json:"interactions,omitempty"`
@@ -84,6 +98,9 @@ type VertexCompatModel struct {
 	// DisplayName is the optional human-readable name shown in model catalogs.
 	DisplayName string `yaml:"display-name,omitempty" json:"display-name,omitempty"`
 
+	// MaxContextLength overrides the context window advertised to Codex clients.
+	MaxContextLength int `yaml:"max-context-length,omitempty" json:"max-context-length,omitempty"`
+
 	// ForceMapping rewrites upstream response model fields back to Alias.
 	ForceMapping bool `yaml:"force-mapping,omitempty" json:"force-mapping,omitempty"`
 
@@ -96,10 +113,11 @@ type VertexCompatModel struct {
 
 func (m VertexCompatModel) GetOpenAPI() *bool { return m.OpenAPI }
 
-func (m VertexCompatModel) GetName() string        { return m.Name }
-func (m VertexCompatModel) GetAlias() string       { return m.Alias }
-func (m VertexCompatModel) GetDisplayName() string { return m.DisplayName }
-func (m VertexCompatModel) GetForceMapping() bool  { return m.ForceMapping }
+func (m VertexCompatModel) GetName() string          { return m.Name }
+func (m VertexCompatModel) GetAlias() string         { return m.Alias }
+func (m VertexCompatModel) GetDisplayName() string   { return m.DisplayName }
+func (m VertexCompatModel) GetMaxContextLength() int { return m.MaxContextLength }
+func (m VertexCompatModel) GetForceMapping() bool    { return m.ForceMapping }
 func (m VertexCompatModel) GetThinking() *registry.ThinkingSupport {
 	return m.Thinking
 }
@@ -118,26 +136,10 @@ func (cfg *Config) SanitizeVertexCompatKeys() {
 		if entry.APIKey == "" {
 			continue
 		}
-		entry.Prefix = normalizeModelPrefix(entry.Prefix)
-		entry.BaseURL = strings.TrimSpace(entry.BaseURL)
-		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
-		entry.OpenAPILocation = strings.TrimSpace(entry.OpenAPILocation)
-		entry.Headers = NormalizeHeaders(entry.Headers)
-		entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
+		entry.NormalizeProviderFields()
 
-		// Sanitize models: remove entries without valid model name
-		sanitizedModels := make([]VertexCompatModel, 0, len(entry.Models))
-		for _, model := range entry.Models {
-			model.Alias = strings.TrimSpace(model.Alias)
-			model.Name = strings.TrimSpace(model.Name)
-			if model.Name != "" {
-				sanitizedModels = append(sanitizedModels, model)
-			}
-		}
-		entry.Models = sanitizedModels
-
-		// Use API key + base URL as uniqueness key
-		uniqueKey := entry.APIKey + "|" + entry.BaseURL
+		// Use API key + base URL + connection-pool settings as uniqueness key
+		uniqueKey := entry.APIKey + "|" + entry.BaseURL + "\x00" + FormatConnectionPoolDedupID(entry.ConnectionPool)
 		if _, exists := seen[uniqueKey]; exists {
 			continue
 		}
@@ -145,4 +147,28 @@ func (cfg *Config) SanitizeVertexCompatKeys() {
 		out = append(out, entry)
 	}
 	cfg.VertexCompatAPIKey = out
+}
+
+// NormalizeProviderFields normalizes Vertex routing and model options even
+// when the API key itself is held outside the option tree.
+func (entry *VertexCompatKey) NormalizeProviderFields() {
+	entry.AccountID = strings.TrimSpace(entry.AccountID)
+	entry.Prefix = normalizeModelPrefix(entry.Prefix)
+	entry.BaseURL = strings.TrimSpace(entry.BaseURL)
+	entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
+	entry.OpenAPILocation = strings.TrimSpace(entry.OpenAPILocation)
+	entry.Headers = NormalizeHeaders(entry.Headers)
+	entry.ExcludedModels = NormalizeExcludedModels(entry.ExcludedModels)
+	entry.RequestScopedErrors = sanitizeRequestScopedErrorRules(entry.RequestScopedErrors)
+
+	// Sanitize models: remove entries without valid model name
+	sanitizedModels := make([]VertexCompatModel, 0, len(entry.Models))
+	for _, model := range entry.Models {
+		model.Alias = strings.TrimSpace(model.Alias)
+		model.Name = strings.TrimSpace(model.Name)
+		if model.Name != "" {
+			sanitizedModels = append(sanitizedModels, model)
+		}
+	}
+	entry.Models = sanitizedModels
 }

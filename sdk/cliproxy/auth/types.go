@@ -4,22 +4,26 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
 // PostAuthHook defines a function that is called after an Auth record is created
@@ -69,7 +73,9 @@ type Auth struct {
 	FileName string `json:"-"`
 	// Storage holds the token persistence implementation used during login flows.
 	Storage baseauth.TokenStorage `json:"-"`
-	// CodexRefreshPatch carries an immutable pending credential update, never configuration.
+	// CopilotCatalog holds this account's discovered routes in memory only.
+	CopilotCatalog *copilot.Catalog `json:"-"`
+	// CodexRefreshPatch shares a credential update and its commit status across clones, never configuration.
 	CodexRefreshPatch *codex.CredentialRefreshPatch `json:"-"`
 	// Label is an optional human readable label for logging.
 	Label string `json:"label,omitempty"`
@@ -83,6 +89,10 @@ type Auth struct {
 	Unavailable bool `json:"unavailable"`
 	// ProxyURL overrides the global proxy setting for this auth if provided.
 	ProxyURL string `json:"proxy_url,omitempty"`
+	// ProxyConnectionPool carries the connection-pool block of this api-key
+	// credential. Nil means no pooling, which is the default. Pools are per
+	// credential, so an override here never shares connections with another auth.
+	ProxyConnectionPool *ProxyConnectionPoolOverride `json:"proxy_connection_pool,omitempty"`
 	// Attributes stores provider specific metadata needed by executors (immutable configuration).
 	Attributes map[string]string `json:"attributes,omitempty"`
 	// Metadata stores runtime mutable provider state (e.g. tokens, cookies).
@@ -95,6 +105,10 @@ type Auth struct {
 	CreatedAt time.Time `json:"created_at"`
 	// UpdatedAt is the last modification timestamp in UTC.
 	UpdatedAt time.Time `json:"updated_at"`
+	// CredentialObservedAt orders account feedback independently of model executions.
+	CredentialObservedAt time.Time `json:"credential_observed_at,omitzero"`
+	// QuotaResetAt fences quota reports predating an explicit account reset.
+	QuotaResetAt time.Time `json:"quota_reset_at,omitzero"`
 	// LastRefreshedAt records the last successful refresh time in UTC.
 	LastRefreshedAt time.Time `json:"last_refreshed_at"`
 	// NextRefreshAfter is the earliest time a refresh should retrigger.
@@ -105,6 +119,9 @@ type Auth struct {
 	NextRetryAfter time.Time `json:"next_retry_after"`
 	// ModelStates tracks per-model runtime availability data.
 	ModelStates map[string]*ModelState `json:"model_states,omitempty"`
+	// Local registrations may publish a bare route independently of the qualified model.
+	// Host projections have their own catalogs and must not consult this process's registry.
+	localModelManager *Manager
 
 	// Runtime carries non-serialisable data used during execution (in-memory only).
 	Runtime any `json:"-"`
@@ -113,6 +130,35 @@ type Auth struct {
 	RejectedAccessToken string `json:"-"`
 	// RejectedSIWCAccessToken tracks the nested SIWC access token rejected by upstream 401 until replaced.
 	RejectedSIWCAccessToken string `json:"-"`
+	// RejectedRefreshToken tracks the outer refresh token rejected as terminal until replaced.
+	RejectedRefreshToken string `json:"-"`
+	// RejectedSIWCRefreshToken tracks the nested SIWC refresh token rejected as terminal until replaced.
+	RejectedSIWCRefreshToken string `json:"-"`
+	// RenewalWarnedRefreshToken tracks the rejected refresh token that already emitted a terminal warning/event.
+	RenewalWarnedRefreshToken string `json:"-"`
+	// RequiresSignIn flags that automatic credential renewal failed with a terminal grant rejection.
+	RequiresSignIn bool `json:"-"`
+	// RefreshError stores the sanitized last refresh failure without being overwritten by request execution results.
+	RefreshError *Error `json:"-"`
+	// RenewalEventAt records when the deduplicated terminal renewal failure event was first observed for the current grant.
+	RenewalEventAt time.Time `json:"-"`
+	// AdoptedAt records when the current credential version was adopted into runtime state.
+	AdoptedAt time.Time `json:"-"`
+	// AdoptedGrantHash records the fingerprint of the credential grant when it was adopted into runtime state,
+	// preserved across upstream automatic refresh rotations and reset when the credential grant is externally replaced.
+	AdoptedGrantHash              string `json:"-"`
+	antigravityOAuthLineage       antigravityOAuthLineage
+	antigravityEnumRegistration   string
+	antigravityEnumRegistrationID uint64
+	antigravitySuppressionOwner   uint64
+	// InferenceVerified reports whether the current credential version completed a real inference response.
+	InferenceVerified bool `json:"-"`
+	// LastInferenceVerifiedAt records when the current credential version last completed an inference response.
+	LastInferenceVerifiedAt time.Time `json:"-"`
+	// RenewalVerified reports whether the current credential version completed an automatic/proactive refresh cycle.
+	RenewalVerified bool `json:"-"`
+	// LastRenewalVerifiedAt records when the current credential version last completed a token refresh.
+	LastRenewalVerifiedAt time.Time `json:"-"`
 
 	Success int64 `json:"-"`
 	Failed  int64 `json:"-"`
@@ -123,6 +169,30 @@ type Auth struct {
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
 	cooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark
+	// captured when auth-level availability recovered (re-enable, cooldown
+	// clear, grant/auth recovery, or recovery success). Late failures stamped
+	// at or below it predated recovery and must not re-disable the credential.
+	availabilityRecoveredSeq uint64 `json:"-"`
+	// quotaResetSeq is the monotonic execution sequence watermark captured
+	// when auth-level quota was reset or restored (ResetQuota, operator
+	// verify release, Devin early restoration, or expired credential_quota).
+	// Late quota/rate-limit failures stamped at or below it must not re-cool.
+	quotaResetSeq uint64 `json:"-"`
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
+	// when an auth-level non-quota cooldown expired and was cleared. Late
+	// non-token-rejection failures stamped at or below it must not re-cool.
+	cooldownExpiredSeq           uint64    `json:"-"`
+	forceCooldownUntil           time.Time `json:"-"`
+	quotaForceCooldownUntil      time.Time `json:"-"`
+	credQuotaForceUntil          time.Time `json:"-"`
+	credentialRetryAfter         time.Time `json:"-"`
+	authCredentialRebindUntil    time.Time `json:"-"`
+	nonAuthCredentialRetryAfter  time.Time `json:"-"`
+	nonAuthCredentialLastError   *Error    `json:"-"`
+	nonAuthCredentialRebindUntil time.Time `json:"-"`
+	nonQuotaCooldownUntil        time.Time `json:"-"`
+	forceCooldownSeeded          bool      `json:"-"`
 
 	recentRequests recentRequestRing `json:"-"`
 	indexAssigned  bool              `json:"-"`
@@ -245,6 +315,7 @@ func (a *Auth) FileSnapshotMatchesDisk() bool {
 
 const (
 	AttributeAuthIndexSeed   = "auth_index_seed"
+	AttributePluginOwned     = "plugin_owned" // Includes plugins that return a single credential.
 	AttributePluginVirtual   = "plugin_virtual"
 	AttributeVirtualSource   = "virtual_source"
 	pluginVirtualAttrEnabled = "true"
@@ -258,6 +329,7 @@ func MarkPluginVirtualAuth(auth *Auth, sourcePath string, ordinal int) {
 	if auth.Attributes == nil {
 		auth.Attributes = make(map[string]string)
 	}
+	auth.Attributes[AttributePluginOwned] = "true"
 	auth.Attributes[AttributePluginVirtual] = pluginVirtualAttrEnabled
 	sourcePath = strings.TrimSpace(sourcePath)
 	if sourcePath != "" {
@@ -326,17 +398,17 @@ type QuotaState struct {
 	// Cooldown transitions must use applyCooldownFields so they cannot replace
 	// this snapshot.
 	Signals map[string]string `json:"signals,omitempty"`
+	// cooldownSignals retains rejected quota headers captured when the active
+	// cooldown was recorded so out-of-order completions cannot overwrite them.
+	cooldownSignals   map[string]string
+	cooldownEvaluated bool
 }
 
 // Clone returns an independent copy of the quota state.
 func (q QuotaState) Clone() QuotaState {
 	copyQuota := q
-	if len(q.Signals) > 0 {
-		copyQuota.Signals = make(map[string]string, len(q.Signals))
-		for key, value := range q.Signals {
-			copyQuota.Signals[key] = value
-		}
-	}
+	copyQuota.Signals = maps.Clone(q.Signals)
+	copyQuota.cooldownSignals = maps.Clone(q.cooldownSignals)
 	return copyQuota
 }
 
@@ -354,7 +426,14 @@ type ModelState struct {
 	LastError *Error `json:"last_error,omitempty"`
 	// Quota retains quota information if this model hit rate limits.
 	Quota QuotaState `json:"quota"`
-	// UpdatedAt tracks the last update timestamp for this model state.
+	// AccountEventAt dates the enclosing account snapshot for refresh/restore.
+	AccountEventAt time.Time `json:"account_event_at,omitzero"`
+	// LastObservedAt includes diagnostic-only feedback. QuotaResetAt orders explicit resets.
+	LastObservedAt time.Time `json:"last_observed_at,omitzero"`
+	QuotaResetAt   time.Time `json:"quota_reset_at,omitzero"`
+	// NonQuota preserves the provenance of independent failures when a model 429 masks them.
+	NonQuota *ModelFailureObservation `json:"non_quota_failure,omitempty"`
+	// UpdatedAt is the execution time. An account wrap or release does not advance it.
 	UpdatedAt time.Time `json:"updated_at"`
 	// cooldownRecordedSeq is the execution sequence watermark captured when
 	// the current model cooldown was recorded. Successes from executions
@@ -362,6 +441,29 @@ type ModelState struct {
 	// must not clear it. Runtime only: zero after restart so restored
 	// cooldowns can still be cleared by any success.
 	cooldownRecordedSeq uint64 `json:"-"`
+	// availabilityRecoveredSeq is the monotonic execution sequence watermark
+	// captured when this model's availability recovered. Late failures stamped
+	// at or below it predated recovery and must not re-cool this model.
+	availabilityRecoveredSeq uint64 `json:"-"`
+	// quotaResetSeq is the monotonic execution sequence watermark captured
+	// when this model's quota was reset or restored. Late quota/rate-limit
+	// failures stamped at or below it must not re-cool this model.
+	quotaResetSeq uint64 `json:"-"`
+	// cooldownExpiredSeq is the monotonic execution sequence watermark captured
+	// when this model's non-quota cooldown expired and was cleared. Late
+	// non-token-rejection failures stamped at or below it must not re-cool.
+	cooldownExpiredSeq uint64 `json:"-"`
+	// QuotaResetFenceAt retains the latest model-level quota reset timestamp
+	// even after a subsequent post-reset result clears QuotaResetAt, so late
+	// feedback started before that reset remains fenced across serialization.
+	QuotaResetFenceAt               time.Time `json:"quota_reset_fence_at,omitzero"`
+	forceCooldownUntil              time.Time `json:"-"`
+	quotaForceCooldownUntil         time.Time `json:"-"`
+	nonQuotaCooldownUntil           time.Time `json:"-"`
+	nonCapacityCooldownUntil        time.Time `json:"-"`
+	nonAuthNonQuotaCooldownUntil    time.Time `json:"-"`
+	nonAuthNonCapacityCooldownUntil time.Time `json:"-"`
+	forceCooldownSeeded             bool      `json:"-"`
 	// credentialQuotaShadow holds this model's independent (own-failure)
 	// cooldown layer while the outer fields present the auth-level
 	// credential quota propagated over it, so quota restoration can drop
@@ -444,6 +546,22 @@ func (a *Auth) RecentRequestsSnapshot(now time.Time) []RecentRequestBucket {
 	return out
 }
 
+// ActiveCopilotCatalog selects the account snapshot or the pre-discovery catalog.
+// A known empty, expired or revoked account directory never reopens preset routes.
+func (a *Auth) ActiveCopilotCatalog(now time.Time) *copilot.Catalog {
+	if a == nil || a.Disabled || a.Status == StatusDisabled {
+		return nil
+	}
+	if a.CopilotCatalog != nil {
+		return a.CopilotCatalog.Active(now)
+	}
+	base, _ := a.Metadata["base_url"].(string)
+	if !copilot.TrustedAPI(base) || !a.HasValidAccessToken(now) || a.RejectedAccessToken != "" && a.RejectedAccessToken == authAccessToken(a) {
+		return nil
+	}
+	return copilot.PresetCatalog
+}
+
 // Clone shallow copies the Auth structure, duplicating maps to avoid accidental mutation.
 func (a *Auth) Clone() *Auth {
 	if a == nil {
@@ -451,14 +569,26 @@ func (a *Auth) Clone() *Auth {
 	}
 	copyAuth := *a
 	copyAuth.Quota = a.Quota.Clone()
+	if a.LastError != nil {
+		copyAuth.LastError = a.LastError.Clone()
+	}
+	if a.RefreshError != nil {
+		copyAuth.RefreshError = a.RefreshError.Clone()
+	}
+	if a.nonAuthCredentialLastError != nil {
+		copyAuth.nonAuthCredentialLastError = a.nonAuthCredentialLastError.Clone()
+	}
 	if a.Attributes != nil {
 		copyAuth.Attributes = make(map[string]string, len(a.Attributes))
 		for key, value := range a.Attributes {
 			copyAuth.Attributes[key] = value
 		}
 	}
+	if a.ProxyConnectionPool != nil {
+		copyAuth.ProxyConnectionPool = a.ProxyConnectionPool.Clone()
+	}
 	if a.Metadata != nil {
-		copyAuth.Metadata = cloneMetadataMap(a.Metadata)
+		copyAuth.Metadata = CloneMetadata(a.Metadata)
 	}
 	if a.ModelStates != nil {
 		copyAuth.ModelStates = make(map[string]*ModelState, len(a.ModelStates))
@@ -470,26 +600,76 @@ func (a *Auth) Clone() *Auth {
 	return &copyAuth
 }
 
-func cloneMetadataMap(src map[string]any) map[string]any {
+// ProxyConnectionPoolOverride holds the per-api-key connection-pool settings.
+// Omitted fields fall back to the pool defaults (300s idle, 2 idle per host).
+type ProxyConnectionPoolOverride struct {
+	Enabled             *bool  `json:"enabled,omitempty"`
+	IdleConnTimeout     string `json:"idle-conn-timeout,omitempty"`
+	MaxIdleConnsPerHost *int   `json:"max-idle-conns-per-host,omitempty"`
+}
+
+// Clone deep copies the override so auth snapshots never share mutable state.
+func (o *ProxyConnectionPoolOverride) seedKey() string {
+	if o == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("pool:")
+	if o.Enabled != nil {
+		b.WriteString(strconv.FormatBool(*o.Enabled))
+	}
+	b.WriteByte(0)
+	b.WriteString(strings.TrimSpace(o.IdleConnTimeout))
+	b.WriteByte(0)
+	if o.MaxIdleConnsPerHost != nil {
+		b.WriteString(strconv.Itoa(*o.MaxIdleConnsPerHost))
+	}
+	return b.String()
+}
+
+func (o *ProxyConnectionPoolOverride) Clone() *ProxyConnectionPoolOverride {
+	if o == nil {
+		return nil
+	}
+	out := &ProxyConnectionPoolOverride{IdleConnTimeout: o.IdleConnTimeout}
+	if o.Enabled != nil {
+		enabled := *o.Enabled
+		out.Enabled = &enabled
+	}
+	if o.MaxIdleConnsPerHost != nil {
+		maxIdle := *o.MaxIdleConnsPerHost
+		out.MaxIdleConnsPerHost = &maxIdle
+	}
+	return out
+}
+
+func cloneMetadataValue(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		return CloneMetadata(typed)
+	case []string:
+		s := make([]string, len(typed))
+		copy(s, typed)
+		return s
+	case []any:
+		s := make([]any, len(typed))
+		for i, item := range typed {
+			s[i] = cloneMetadataValue(item)
+		}
+		return s
+	default:
+		return value
+	}
+}
+
+// CloneMetadata copies nested credential objects and arrays for independent mutation.
+func CloneMetadata(src map[string]any) map[string]any {
 	if src == nil {
 		return nil
 	}
 	dst := make(map[string]any, len(src))
 	for key, value := range src {
-		switch typed := value.(type) {
-		case map[string]any:
-			dst[key] = cloneMetadataMap(typed)
-		case []string:
-			s := make([]string, len(typed))
-			copy(s, typed)
-			dst[key] = s
-		case []any:
-			s := make([]any, len(typed))
-			copy(s, typed)
-			dst[key] = s
-		default:
-			dst[key] = value
-		}
+		dst[key] = cloneMetadataValue(value)
 	}
 	return dst
 }
@@ -501,6 +681,52 @@ func stableAuthIndex(seed string) string {
 	}
 	sum := sha256.Sum256([]byte(seed))
 	return hex.EncodeToString(sum[:8])
+}
+
+// OAuthGrantFingerprint computes a SHA-256 fingerprint of an OAuth grant's tokens and account identity.
+func OAuthGrantFingerprint(accessToken, refreshToken, email, accountID string) string {
+	accessToken = strings.TrimSpace(accessToken)
+	refreshToken = strings.TrimSpace(refreshToken)
+	email = strings.ToLower(strings.TrimSpace(email))
+	accountID = strings.ToLower(strings.TrimSpace(accountID))
+	if accessToken == "" && refreshToken == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(accessToken + "\x00" + refreshToken + "\x00" + email + "\x00" + accountID))
+	return hex.EncodeToString(sum[:])
+}
+
+// AuthGrantFingerprint computes a SHA-256 fingerprint of the credential's token grant and account identity.
+func AuthGrantFingerprint(a *Auth) string {
+	if a == nil {
+		return ""
+	}
+	accessToken := authOuterAccessToken(a)
+	if accessToken == "" {
+		accessToken = authAccessToken(a)
+	}
+	if accessToken == "" {
+		accessToken = authMetadataString(a, "api_key")
+	}
+	if accessToken == "" && a.Attributes != nil {
+		accessToken = strings.TrimSpace(a.Attributes["api_key"])
+	}
+	if accessToken == "" {
+		accessToken = authMetadataString(a, "session_token")
+	}
+	if accessToken == "" && a.Attributes != nil {
+		accessToken = strings.TrimSpace(a.Attributes["session_token"])
+	}
+	refreshToken := authRefreshToken(a)
+	email := authMetadataString(a, "email")
+	if email == "" && a.Attributes != nil {
+		email = strings.TrimSpace(a.Attributes["email"])
+	}
+	accountID := authMetadataString(a, "account_id")
+	if accountID == "" && a.Attributes != nil {
+		accountID = strings.TrimSpace(a.Attributes["account_id"])
+	}
+	return OAuthGrantFingerprint(accessToken, refreshToken, email, accountID)
 }
 
 func (a *Auth) indexSeed() string {
@@ -578,7 +804,11 @@ func (a *Auth) indexSeed() string {
 		}
 	}
 	if apiPrefix != "" {
-		return apiPrefix + ":" + strings.TrimSpace(baseURL) + "+" + strings.TrimSpace(apiKey)
+		seed := apiPrefix + ":" + strings.TrimSpace(baseURL) + "+" + strings.TrimSpace(apiKey)
+		if poolSeed := a.ProxyConnectionPool.seedKey(); poolSeed != "" {
+			seed += "\x00" + poolSeed
+		}
+		return seed
 	}
 
 	if id := strings.TrimSpace(a.ID); id != "" {
@@ -617,13 +847,9 @@ func (m *ModelState) Clone() *ModelState {
 	}
 	copyState := *m
 	copyState.Quota = m.Quota.Clone()
+	copyState.NonQuota = m.NonQuota.clone()
 	if m.LastError != nil {
-		copyState.LastError = &Error{
-			Code:       m.LastError.Code,
-			Message:    m.LastError.Message,
-			Retryable:  m.LastError.Retryable,
-			HTTPStatus: m.LastError.HTTPStatus,
-		}
+		copyState.LastError = m.LastError.Clone()
 	}
 	if m.credentialQuotaShadow != nil {
 		copyState.credentialQuotaShadow = m.credentialQuotaShadow.cloneShallow()
@@ -638,14 +864,10 @@ func (m *ModelState) cloneShallow() *ModelState {
 	}
 	copyState := *m
 	copyState.Quota = m.Quota.Clone()
+	copyState.NonQuota = m.NonQuota.clone()
 	copyState.credentialQuotaShadow = nil
 	if m.LastError != nil {
-		copyState.LastError = &Error{
-			Code:       m.LastError.Code,
-			Message:    m.LastError.Message,
-			Retryable:  m.LastError.Retryable,
-			HTTPStatus: m.LastError.HTTPStatus,
-		}
+		copyState.LastError = m.LastError.Clone()
 	}
 	return &copyState
 }
@@ -727,7 +949,9 @@ func (a *Auth) RequestRetryOverride() (int, bool) {
 	return 0, false
 }
 
-func parseBoolAny(val any) (bool, bool) {
+// ParseCredentialBool reads a boolean flag or its legacy string representation.
+// The second result distinguishes explicit false from absent or invalid input.
+func ParseCredentialBool(val any) (bool, bool) {
 	switch typed := val.(type) {
 	case bool:
 		return typed, true
@@ -741,6 +965,13 @@ func parseBoolAny(val any) (bool, bool) {
 			return false, false
 		}
 		return parsed, true
+	default:
+		return false, false
+	}
+}
+
+func parseBoolAny(val any) (bool, bool) {
+	switch typed := val.(type) {
 	case float64:
 		return typed != 0, true
 	case json.Number:
@@ -750,7 +981,7 @@ func parseBoolAny(val any) (bool, bool) {
 		}
 		return parsed != 0, true
 	default:
-		return false, false
+		return ParseCredentialBool(val)
 	}
 }
 
@@ -823,34 +1054,48 @@ func IsCodexUseSIWC(a *Auth) bool {
 	if a == nil {
 		return false
 	}
-	enabled := false
+	provider := strings.TrimSpace(a.Provider)
+	if provider == "" && a.Metadata != nil {
+		if rawType, ok := a.Metadata["type"].(string); ok {
+			provider = strings.TrimSpace(rawType)
+		}
+	}
+	if provider != "" && !strings.EqualFold(provider, "codex") {
+		return false
+	}
 	if len(a.Attributes) > 0 {
 		if raw := strings.TrimSpace(a.Attributes["use_siwc"]); raw != "" {
 			if parsed, ok := parseBoolAny(raw); ok {
-				enabled = parsed
+				return parsed
 			}
 		}
 	}
-	if !enabled && a.Metadata != nil {
+	if a.Metadata != nil {
 		if parsed, ok := parseBoolAny(a.Metadata["use_siwc"]); ok {
-			enabled = parsed
+			return parsed
 		}
 	}
-	return enabled
+	return false
 }
 
-// IsCodexClientUserAgent reports whether userAgent identifies a Codex client.
-func IsCodexClientUserAgent(userAgent string) bool {
+// IsCodexClientUserAgent reports whether userAgent identifies a Codex client,
+// matching both the built-in Codex client User-Agents and any configured extra User-Agents.
+func IsCodexClientUserAgent(userAgent string, extraUserAgents ...string) bool {
 	ua := strings.ToLower(strings.TrimSpace(userAgent))
 	if ua == "" {
 		return false
 	}
-	return strings.Contains(ua, "codex-desktop") ||
+	if strings.Contains(ua, "codex-desktop") ||
 		strings.Contains(ua, "codex desktop") ||
 		strings.Contains(ua, "codex-rs") ||
 		strings.Contains(ua, "codex_cli_rs") ||
 		strings.Contains(ua, "codex-tui") ||
-		strings.Contains(ua, "codex_exec")
+		strings.Contains(ua, "codex_exec") ||
+		strings.Contains(ua, "codex-acp") ||
+		strings.Contains(ua, "codex_acp") {
+		return true
+	}
+	return internalconfig.MatchCodexExtraUserAgent(userAgent, extraUserAgents)
 }
 
 func headerValueFromHTTPHeader(headers http.Header, name string) string {
@@ -873,18 +1118,94 @@ func headerValueFromHTTPHeader(headers http.Header, name string) string {
 	return ""
 }
 
+type codexClientRequestContextKey struct{}
+type codexExtraUserAgentsContextKey struct{}
+
+type codexExtraUserAgentsSnapshot struct {
+	values []string
+}
+
+// WithCodexExtraUserAgents stores configured extra Codex client User-Agent identifiers in ctx.
+// Even an empty list is stored as an explicit snapshot so later asynchronous stages do not
+// re-read a hot-reloaded configuration for an in-flight request.
+func WithCodexExtraUserAgents(ctx context.Context, extraUserAgents []string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normalized := internalconfig.NormalizeCodexExtraUserAgents(extraUserAgents)
+	return context.WithValue(ctx, codexExtraUserAgentsContextKey{}, codexExtraUserAgentsSnapshot{
+		values: slices.Clone(normalized),
+	})
+}
+
+// WithCodexExtraUserAgentsIfUnset stores configured extra Codex client User-Agent identifiers
+// in ctx only when ctx does not already carry an explicit snapshot (including an empty snapshot).
+func WithCodexExtraUserAgentsIfUnset(ctx context.Context, extraUserAgents []string) context.Context {
+	if _, hasSnapshot := codexExtraUserAgentsSnapshotFromContext(ctx); hasSnapshot {
+		return ctx
+	}
+	return WithCodexExtraUserAgents(ctx, extraUserAgents)
+}
+
+func codexExtraUserAgentsSnapshotFromContext(ctx context.Context) ([]string, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	snapshot, ok := ctx.Value(codexExtraUserAgentsContextKey{}).(codexExtraUserAgentsSnapshot)
+	if !ok {
+		return nil, false
+	}
+	return snapshot.values, true
+}
+
+// CodexExtraUserAgentsFromContext returns a copy of any configured extra Codex client
+// User-Agent identifiers attached to ctx.
+func CodexExtraUserAgentsFromContext(ctx context.Context) []string {
+	extra, ok := codexExtraUserAgentsSnapshotFromContext(ctx)
+	if !ok || len(extra) == 0 {
+		return nil
+	}
+	return slices.Clone(extra)
+}
+
+// WithCodexClientRequest stores the resolved Codex client detection flag in ctx
+// so asynchronous post-request paths do not read a reused gin.Context.
+func WithCodexClientRequest(ctx context.Context, isCodexClient bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, codexClientRequestContextKey{}, isCodexClient)
+}
+
 // IsCodexClientRequest reports whether the request originates from a Codex client.
 func IsCodexClientRequest(ctx context.Context, clientHeaders ...http.Header) bool {
-	if ctx != nil {
-		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
-			if IsCodexClientUserAgent(headerValueFromHTTPHeader(ginCtx.Request.Header, "User-Agent")) {
-				return true
-			}
+	extra, _ := codexExtraUserAgentsSnapshotFromContext(ctx)
+	return isCodexClientRequestWithExtra(ctx, extra, false, clientHeaders...)
+}
+
+func isCodexClientRequestWithExtra(ctx context.Context, extra []string, checkGinBeforeSnapshot bool, clientHeaders ...http.Header) bool {
+	for _, headers := range clientHeaders {
+		if IsCodexClientUserAgent(headerValueFromHTTPHeader(headers, "User-Agent"), extra...) {
+			return true
 		}
 	}
-	for _, headers := range clientHeaders {
-		if IsCodexClientUserAgent(headerValueFromHTTPHeader(headers, "User-Agent")) {
-			return true
+	if ctx != nil {
+		if checkGinBeforeSnapshot {
+			if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+				if IsCodexClientUserAgent(headerValueFromHTTPHeader(ginCtx.Request.Header, "User-Agent"), extra...) {
+					return true
+				}
+			}
+		}
+		if isCodex, ok := ctx.Value(codexClientRequestContextKey{}).(bool); ok {
+			return isCodex
+		}
+		if !checkGinBeforeSnapshot {
+			if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+				if IsCodexClientUserAgent(headerValueFromHTTPHeader(ginCtx.Request.Header, "User-Agent"), extra...) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -893,10 +1214,23 @@ func IsCodexClientRequest(ctx context.Context, clientHeaders ...http.Header) boo
 // IsCodexUseSIWCForRequest reports whether a request should use the nested SIWC credential section.
 // Requests from Codex clients ignore use_siwc and always use non-SIWC credentials.
 func IsCodexUseSIWCForRequest(ctx context.Context, a *Auth, clientHeaders ...http.Header) bool {
+	if !IsCodexUseSIWC(a) {
+		return false
+	}
 	if IsCodexClientRequest(ctx, clientHeaders...) {
 		return false
 	}
-	return IsCodexUseSIWC(a)
+	return true
+}
+
+// SupportsCodexVideo checks static routing eligibility. Actual app entitlement
+// is determined by the upstream service, not the subscription name.
+func SupportsCodexVideo(ctx context.Context, a *Auth, headers http.Header) bool {
+	if a == nil || a.Provider != "codex" || a.AuthKind() != AuthKindOAuth || a.Attributes["base_url"] != "" || a.Attributes["api_key"] != "" || IsCodexUseSIWCForRequest(ctx, a, headers) {
+		return false
+	}
+	account, _ := a.Metadata["account_id"].(string)
+	return strings.TrimSpace(account) != ""
 }
 
 // OuterExpirationTime extracts the outer credential expiration timestamp, ignoring the nested "siwc" section.
@@ -943,6 +1277,15 @@ const CodexOuterRefreshLead = 96 * time.Hour
 // CodexSIWCRefreshLead is the minimum remaining validity required before refreshing
 // a Sign in with ChatGPT (SIWC) token, matching pi's DEFAULT_OAUTH_MINIMUM_VALIDITY_MS (5 minutes).
 const CodexSIWCRefreshLead = 5 * time.Minute
+
+// SIWCEarliestRefreshTime returns the server's lower bound for SIWC token renewal.
+func (a *Auth) SIWCEarliestRefreshTime() (time.Time, bool) {
+	if a == nil || a.Metadata == nil {
+		return time.Time{}, false
+	}
+	siwc, _ := a.Metadata["siwc"].(map[string]any)
+	return lookupMetadataTime(siwc, "earliest_refresh_at")
+}
 
 // SIWCStatus represents the read-only validity state of a Codex SIWC credential.
 type SIWCStatus string
@@ -1045,6 +1388,19 @@ func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh
 	}
 	hasRefresh = true
 
+	if a.RejectedRefreshToken != "" && authRefreshToken(a) == a.RejectedRefreshToken {
+		if expiry, hasExpiry := a.OuterExpirationTime(); hasExpiry && !expiry.IsZero() {
+			if expiry.After(now) {
+				return expiry, true, false
+			}
+			if IsCodexUseSIWC(a) {
+				return time.Time{}, false, false
+			}
+			return now, true, true
+		}
+		return time.Time{}, false, false
+	}
+
 	outerToken := authOuterAccessToken(a)
 	if outerToken == "" || (a.RejectedAccessToken != "" && a.RejectedAccessToken == outerToken) {
 		return now, true, true
@@ -1119,6 +1475,10 @@ func CodexOuterNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh
 
 // CodexSIWCNeedsRefresh evaluates the nested "siwc" credential section refresh due time and whether it needs refresh at now.
 func CodexSIWCNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh bool, needsRefresh bool) {
+	return codexSIWCNeedsRefresh(a, now, false)
+}
+
+func codexSIWCNeedsRefresh(a *Auth, now time.Time, managedByHome bool) (dueAt time.Time, hasRefresh bool, needsRefresh bool) {
 	if a == nil || a.Metadata == nil {
 		return time.Time{}, false, false
 	}
@@ -1128,35 +1488,77 @@ func CodexSIWCNeedsRefresh(a *Auth, now time.Time) (dueAt time.Time, hasRefresh 
 	}
 	refreshToken, _ := siwcMap["refresh_token"].(string)
 	clientID, _ := siwcMap["client_id"].(string)
-	if strings.TrimSpace(refreshToken) == "" || strings.TrimSpace(clientID) == "" {
+	if (!managedByHome && strings.TrimSpace(refreshToken) == "") || strings.TrimSpace(clientID) == "" {
 		return time.Time{}, false, false
 	}
 	hasRefresh = true
 
+	if a.RejectedSIWCRefreshToken != "" && strings.TrimSpace(refreshToken) == a.RejectedSIWCRefreshToken {
+		if expiry, hasExpiry := a.SIWCExpirationTime(); hasExpiry && !expiry.IsZero() {
+			if expiry.After(now) {
+				return expiry, true, false
+			}
+			if !IsCodexUseSIWC(a) {
+				return time.Time{}, false, false
+			}
+			return now, true, true
+		}
+		return time.Time{}, false, false
+	}
+
 	siwcToken, _ := siwcMap["access_token"].(string)
 	siwcToken = strings.TrimSpace(siwcToken)
-	if siwcToken == "" {
+	due := now
+	if siwcToken != "" && !a.isSIWCAccessTokenRejected(siwcToken) {
+		// The legacy expired field already includes a margin; prefer the real expiry.
+		expiry, hasExpiry := a.SIWCRealExpirationTime()
+		if !hasExpiry {
+			expiry, hasExpiry = a.SIWCExpirationTime()
+		}
+		if hasExpiry && !expiry.IsZero() {
+			due = expiry.Add(-CodexSIWCRefreshLead)
+		} else if lastRefresh, okLast := lookupMetadataTime(siwcMap, "last_refresh", "lastRefresh"); okLast && !lastRefresh.IsZero() {
+			due = lastRefresh.Add(CodexSIWCRefreshLead)
+		}
+	}
+	if earliest, okEarliest := a.SIWCEarliestRefreshTime(); okEarliest && earliest.After(due) {
+		due = earliest
+	}
+	if !due.After(now) {
 		return now, true, true
 	}
-	if a.isSIWCAccessTokenRejected(siwcToken) {
-		return now, true, true
+	return due, true, false
+}
+
+// OuterAccessTokenExpirationTime returns the expiration time of the outer access_token,
+// ignoring the nested "siwc" section.
+func (a *Auth) OuterAccessTokenExpirationTime() (time.Time, bool) {
+	if a == nil {
+		return time.Time{}, false
 	}
-	expiry, hasExpiry := a.SIWCExpirationTime()
-	if hasExpiry && !expiry.IsZero() {
-		due := expiry.Add(-CodexSIWCRefreshLead)
-		if !due.After(now) {
-			return now, true, true
-		}
-		return due, true, false
+	tokenStr := authOuterAccessToken(a)
+	if tokenStr == "" {
+		return time.Time{}, false
 	}
-	if lastRefresh, okLast := lookupMetadataTime(siwcMap, "last_refresh", "lastRefresh"); okLast && !lastRefresh.IsZero() {
-		due := lastRefresh.Add(CodexSIWCRefreshLead)
-		if !due.After(now) {
-			return now, true, true
-		}
-		return due, true, false
+	if a.RejectedAccessToken != "" && a.RejectedAccessToken == tokenStr {
+		return time.Unix(0, 0), true
 	}
-	return now, true, true
+	if jwtExp, ok := parseJWTExp(tokenStr); ok {
+		return jwtExp, true
+	}
+	return a.OuterExpirationTime()
+}
+
+// AccessTokenExpirationTimeForRequest returns the expiration time of the access_token
+// selected for the request context and client headers.
+func (a *Auth) AccessTokenExpirationTimeForRequest(ctx context.Context, clientHeaders ...http.Header) (time.Time, bool) {
+	if a == nil {
+		return time.Time{}, false
+	}
+	if IsCodexUseSIWC(a) && !IsCodexUseSIWCForRequest(ctx, a, clientHeaders...) {
+		return a.OuterAccessTokenExpirationTime()
+	}
+	return a.AccessTokenExpirationTime()
 }
 
 // AccessTokenExpirationTime returns the expiration time of the specific access_token.
@@ -1196,6 +1598,100 @@ func (a *Auth) HasValidAccessToken(now time.Time) bool {
 		return exp.After(now)
 	}
 	return true
+}
+
+const (
+	RenewalStateSignInRequired        = "sign_in_required"
+	RenewalStateExpiredSignInRequired = "expired_sign_in_required"
+	RenewalStateRetryScheduled        = "retry_scheduled"
+	RenewalStateRenewalVerified       = "renewal_verified"
+	RenewalStateAwaitingFirstRenewal  = "awaiting_first_renewal"
+	RenewalStateDisabled              = "disabled"
+
+	RecoveryStageSignInRequired    = "sign_in_required"
+	RecoveryStageCredentialSaved   = "credential_saved"
+	RecoveryStageQuotaBlocked      = "quota_blocked"
+	RecoveryStageRenewalVerified   = "renewal_verified"
+	RecoveryStageInferenceVerified = "inference_verified"
+	RecoveryStageLoaded            = "loaded"
+)
+
+// RenewalStateAt returns the structured renewal lifecycle state at the given time.
+func (a *Auth) RenewalStateAt(now time.Time) string {
+	if a == nil {
+		return ""
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if hasClaudeAccountOnHoldDisabled(a) {
+		return RenewalStateDisabled
+	}
+	if a.RequiresSignIn {
+		if !a.HasValidAccessToken(now) || hasUnauthorizedAuthFailure(a) {
+			return RenewalStateExpiredSignInRequired
+		}
+		return RenewalStateSignInRequired
+	}
+	if a.RefreshError != nil {
+		if (a.Disabled || a.Status == StatusDisabled) && !a.RefreshError.Retryable && a.NextRefreshAfter.IsZero() {
+			return RenewalStateDisabled
+		}
+		return RenewalStateRetryScheduled
+	}
+	if a.RenewalVerified {
+		return RenewalStateRenewalVerified
+	}
+	return RenewalStateAwaitingFirstRenewal
+}
+
+// RecoveryStageAt returns the structured post-login / runtime adoption and verification stage at the given time.
+func (a *Auth) RecoveryStageAt(now time.Time) string {
+	if a == nil {
+		return ""
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if a.RequiresSignIn {
+		return RecoveryStageSignInRequired
+	}
+	if a.hasActiveQuotaBlock(now) {
+		return RecoveryStageQuotaBlocked
+	}
+	if a.RenewalVerified {
+		return RecoveryStageRenewalVerified
+	}
+	if a.InferenceVerified {
+		return RecoveryStageInferenceVerified
+	}
+	return RecoveryStageLoaded
+}
+
+func (a *Auth) hasActiveQuotaBlock(now time.Time) bool {
+	if a == nil {
+		return false
+	}
+	if a.Quota.Exceeded && !a.Quota.NextRecoverAt.IsZero() && a.Quota.NextRecoverAt.After(now) {
+		return true
+	}
+	if a.Unavailable && !a.NextRetryAfter.IsZero() && a.NextRetryAfter.After(now) &&
+		a.LastError != nil && a.LastError.HTTPStatus == http.StatusTooManyRequests {
+		return true
+	}
+	for _, ms := range a.ModelStates {
+		if ms == nil {
+			continue
+		}
+		if ms.Quota.Exceeded && !ms.Quota.NextRecoverAt.IsZero() && ms.Quota.NextRecoverAt.After(now) {
+			return true
+		}
+		if ms.Unavailable && !ms.NextRetryAfter.IsZero() && ms.NextRetryAfter.After(now) &&
+			ms.LastError != nil && ms.LastError.HTTPStatus == http.StatusTooManyRequests {
+			return true
+		}
+	}
+	return false
 }
 
 var (

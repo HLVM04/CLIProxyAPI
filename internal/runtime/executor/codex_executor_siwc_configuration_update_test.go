@@ -5,15 +5,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
-	"github.com/tidwall/gjson"
 )
 
 // SIWC (Sign in with ChatGPT) subscriptions reject configuration_update input
@@ -78,10 +79,10 @@ func TestStripCodexSIWCUnsupportedFieldsConfigurationUpdates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := stripCodexSIWCUnsupportedFields([]byte(tc.body), false)
-			if input := gjson.GetBytes(got, "input").Raw; input != tc.wantInput {
+			if input := ojson.GetBytes(got, "input").Raw; input != tc.wantInput {
 				t.Fatalf("input = %s, want %s; body=%s", input, tc.wantInput, got)
 			}
-			if effort := gjson.GetBytes(got, "reasoning.effort").String(); effort != tc.wantEffort {
+			if effort := ojson.GetBytes(got, "reasoning.effort").String(); effort != tc.wantEffort {
 				t.Fatalf("reasoning.effort = %q, want %q; body=%s", effort, tc.wantEffort, got)
 			}
 		})
@@ -90,10 +91,10 @@ func TestStripCodexSIWCUnsupportedFieldsConfigurationUpdates(t *testing.T) {
 	t.Run("summary and other reasoning fields are preserved", func(t *testing.T) {
 		body := `{"reasoning":{"effort":"medium","summary":"auto","other":7},"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"user","content":"hi"}]}`
 		got := stripCodexSIWCUnsupportedFields([]byte(body), false)
-		if summary := gjson.GetBytes(got, "reasoning.summary").String(); summary != "auto" {
+		if summary := ojson.GetBytes(got, "reasoning.summary").String(); summary != "auto" {
 			t.Fatalf("reasoning.summary = %q, want auto; body=%s", summary, got)
 		}
-		if other := gjson.GetBytes(got, "reasoning.other").Int(); other != 7 {
+		if other := ojson.GetBytes(got, "reasoning.other").Int(); other != 7 {
 			t.Fatalf("reasoning.other = %d, want 7; body=%s", other, got)
 		}
 	})
@@ -142,12 +143,12 @@ func assertCodexSIWCUpdateStripped(t *testing.T, gotBody []byte, wantEffort stri
 	if len(gotBody) == 0 {
 		t.Fatal("upstream body was not captured")
 	}
-	for _, item := range gjson.GetBytes(gotBody, "input").Array() {
+	for _, item := range ojson.GetBytes(gotBody, "input").Array() {
 		if item.Get("type").String() == "configuration_update" {
 			t.Fatalf("SIWC upstream body still contains configuration_update: %s", gotBody)
 		}
 	}
-	if effort := gjson.GetBytes(gotBody, "reasoning.effort").String(); effort != wantEffort {
+	if effort := ojson.GetBytes(gotBody, "reasoning.effort").String(); effort != wantEffort {
 		t.Fatalf("SIWC upstream reasoning.effort = %q, want %q; body=%s", effort, wantEffort, gotBody)
 	}
 }
@@ -256,7 +257,7 @@ func TestCodexWebsocketsExecuteUseSIWCStripsConfigurationUpdates(t *testing.T) {
 	select {
 	case gotBody := <-captured:
 		assertCodexSIWCUpdateStripped(t, gotBody, "high")
-		if cacheKey := gjson.GetBytes(gotBody, "prompt_cache_key").String(); cacheKey != codexSIWCUpdatePromptCacheKey {
+		if cacheKey := ojson.GetBytes(gotBody, "prompt_cache_key").String(); cacheKey != codexSIWCUpdatePromptCacheKey {
 			t.Fatalf("prompt_cache_key = %q, want %q; body=%s", cacheKey, codexSIWCUpdatePromptCacheKey, gotBody)
 		}
 	case <-time.After(5 * time.Second):
@@ -348,34 +349,48 @@ func TestCodexExecutorUseSIWCInvalidSuffixPromotesConfigurationUpdate(t *testing
 }
 
 func TestCodexExecutorWithoutSIWCKeepsConfigurationUpdates(t *testing.T) {
-	var gotBody []byte
+	captured := make(chan []byte, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		gotBody = body
+		captured <- body
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte(`data: {"type":"response.completed","response":{"id":"resp_oauth_update","object":"response","status":"completed","model":"gpt-6-astra","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}` + "\n\n"))
+		event := ojson.NewDocString(`{"type":"response.completed","response":{"id":"resp_oauth_update","object":"response","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":2,"total_tokens":3}}}`)
+		if errSet := event.Set("response.model", ojson.GetBytes(body, "model").String()); errSet != nil {
+			t.Error(errSet)
+			return
+		}
+		_, _ = io.WriteString(w, "data: "+event.String()+"\n\n")
 	}))
 	defer server.Close()
 
 	executor := NewCodexExecutor(&config.Config{})
-	_, err := executor.Execute(context.Background(), codexOAuthTestAuth(server.URL), cliproxyexecutor.Request{
-		Model:   "gpt-6-astra",
-		Payload: []byte(codexSIWCUpdatePayload),
-	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai-response")})
-	if err != nil {
-		t.Fatalf("Execute error: %v", err)
-	}
-
-	updates := 0
-	for _, item := range gjson.GetBytes(gotBody, "input").Array() {
-		if item.Get("type").String() == "configuration_update" {
-			updates++
-		}
-	}
-	if updates != 2 {
-		t.Fatalf("non-SIWC upstream configuration_update count = %d, want 2; body=%s", updates, gotBody)
-	}
-	if effort := gjson.GetBytes(gotBody, "reasoning.effort").String(); effort != "medium" {
-		t.Fatalf("non-SIWC upstream reasoning.effort = %q, want pinned %q; body=%s", effort, "medium", gotBody)
+	for _, tc := range []struct {
+		model, payload, baseline string
+		updates                  []string
+	}{
+		{"gpt-6-astra", codexSIWCUpdatePayload, "medium", []string{"low", "high"}},
+		{"gpt-6.3-astra", `{"model":"gpt-6.3-astra","reasoning":{"effort":"xhigh"},"input":[{"role":"user","content":"hi"},{"type":"configuration_update","reasoning":{"effort":"max"}}]}`, "xhigh", []string{"max"}},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			_, err := executor.Execute(t.Context(), codexOAuthTestAuth(server.URL), cliproxyexecutor.Request{
+				Model: tc.model, Payload: []byte(tc.payload),
+			}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai-response")})
+			if err != nil {
+				t.Fatalf("Execute error: %v", err)
+			}
+			gotBody := <-captured
+			var updates []string
+			for _, item := range ojson.GetBytes(gotBody, "input").Array() {
+				if item.Get("type").String() == "configuration_update" {
+					updates = append(updates, item.Get("reasoning.effort").String())
+				}
+			}
+			if !slices.Equal(updates, tc.updates) {
+				t.Fatalf("upstream updates = %v, want %v", updates, tc.updates)
+			}
+			if effort := ojson.GetBytes(gotBody, "reasoning.effort").String(); effort != tc.baseline {
+				t.Fatalf("upstream baseline = %q, want %q", effort, tc.baseline)
+			}
+		})
 	}
 }
